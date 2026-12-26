@@ -61,6 +61,7 @@ filterwarnings = [
     "ignore:numpy\\.core is deprecated.*:DeprecationWarning",
     "ignore::Warning:litestar.*",
     "ignore::DeprecationWarning:evidently.*",
+    "ignore:invalid escape sequence.*:SyntaxWarning",
     "ignore:ks_2samp.*:RuntimeWarning",
     "ignore:.*pkg_resources.*:DeprecationWarning",
 ]
