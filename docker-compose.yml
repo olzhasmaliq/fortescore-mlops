@@ -3,12 +3,13 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: fortescore
-      POSTGRES_PASSWORD: fortescore_dev_password
+      POSTGRES_PASSWORD: fortescore
       POSTGRES_DB: fortescore
     ports:
       - "5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
+      - ./sql/init_mlflow_db.sql:/docker-entrypoint-initdb.d/01_init_mlflow_db.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U fortescore -d fortescore"]
       interval: 5s
@@ -24,7 +25,7 @@ services:
       MLFLOW_DISABLE_AGENT_HINT: "1"
     command: >
       uv run --no-sync mlflow server
-      --backend-store-uri sqlite:////mlflow_store/mlflow.db
+      --backend-store-uri postgresql+pg8000://fortescore:fortescore@postgres:5432/mlflow_db
       --default-artifact-root /mlflow_store/mlartifacts
       --host 0.0.0.0
       --port 5000
@@ -46,10 +47,11 @@ services:
       mlflow:
         condition: service_healthy
     environment:
-      FORTESCORE_DATABASE_URL: postgresql+pg8000://fortescore:fortescore_dev_password@postgres:5432/fortescore
+      FORTESCORE_DATABASE_URL: postgresql+pg8000://fortescore:fortescore@postgres:5432/fortescore
       FORTESCORE_MLFLOW_TRACKING_URI: http://mlflow:5000
       FORTESCORE_MLFLOW_ARTIFACT_ROOT: /mlflow_store/mlartifacts
       FORTESCORE_REPORTS_DIR: /app/reports
+      FORTESCORE_DEV_MODE: "1"
       MLFLOW_DISABLE_AGENT_HINT: "1"
     ports:
       - "8000:8000"
