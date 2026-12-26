@@ -2,23 +2,36 @@
 
 Measures:
 - Chronological holdout ROC-AUC, Gini (+95% bootstrap CI), PR-AUC, KS, Weekly Stability
+  under 90-day label-maturity censoring
+- Feature-group ablation (Application-only -> +Bureau -> +Transactions -> Full 24 features)
 - Raw vs. calibrated Brier score and 10-bin ECE
 - Kazakhstan KZT Expected-Loss business profit lift & default capture rate
-- Live /score CPU latency (p50, p95, p99 across 200 requests incl. TreeSHAP + DB audit logging)
+- Concurrent async FastAPI /score load test (50 concurrent workers, 500 total requests)
 - Clean vs. shifted production_stream drift detection (PSI, KS, Evidently HTML/JSON)
+- Real non-synthetic public benchmark check: UCI Default of Credit Card Clients (30,000 rows)
 - Honest subgroup & calibration-bin error analysis for evals/ERROR_ANALYSIS.md
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
+import httpx
+import lightgbm as lgb
 import numpy as np
-from fastapi.testclient import TestClient
+import pandas as pd
+from catboost import CatBoostClassifier
+from sklearn.datasets import fetch_openml
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from fortescore.config import Settings, get_settings
 from fortescore.db.loader import load_synthetic_data
@@ -27,10 +40,53 @@ from fortescore.features.store import extract_training_frame
 from fortescore.monitoring.drift import run_drift_analysis
 from fortescore.schemas import ALL_FEATURES
 from fortescore.serving.main import create_app
-from fortescore.training.metrics import bootstrap_metric_ci, compute_binary_metrics
-from fortescore.training.pipeline import run_training_pipeline, split_temporal_frame
+from fortescore.training.calibration import select_and_fit_calibrator
+from fortescore.training.metrics import (
+    bootstrap_metric_ci,
+    compute_binary_metrics,
+    compute_weekly_stability,
+)
+from fortescore.training.pipeline import (
+    TemporalSplits,
+    TreeFeatureEncoder,
+    run_training_pipeline,
+    split_temporal_frame,
+)
 
 os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
+
+APP_FEATURES: tuple[str, ...] = (
+    "loan_amount_kzt",
+    "annuity_kzt",
+    "income_kzt",
+    "tenure_months",
+    "pti_ratio",
+    "loan_to_income",
+    "region_kz",
+    "channel",
+)
+BUREAU_FEATURES: tuple[str, ...] = (
+    "active_loans",
+    "total_debt_kzt",
+    "dti_ratio",
+    "credit_utilization",
+    "utilization_trend_90d",
+    "bureau_max_dpd_30d",
+    "bureau_max_dpd_180d",
+)
+TXN_FEATURES: tuple[str, ...] = (
+    "missed_payments_30d",
+    "missed_payments_90d",
+    "missed_payments_180d",
+    "max_dpd_90d",
+    "max_dpd_180d",
+)
+VELOCITY_FEATURES: tuple[str, ...] = (
+    "prior_app_count",
+    "prior_app_velocity_90d",
+    "prior_approval_ratio",
+    "days_since_prev_app",
+)
 
 
 def _compute_calibration_bins(
@@ -93,6 +149,250 @@ def _compute_subgroup_metrics(
     return rows
 
 
+def _run_feature_ablation(splits: TemporalSplits, seed: int) -> list[dict[str, Any]]:
+    """Quantify incremental holdout lift across feature groups using identical LightGBM params."""
+    encoder = TreeFeatureEncoder().fit(splits.train)
+    x_tr_all = encoder.transform_numpy(splits.train)
+    x_cal_all = encoder.transform_numpy(splits.calibration)
+    x_ho_all = encoder.transform_numpy(splits.holdout)
+
+    y_tr = splits.train["target"].to_numpy(dtype=np.int64)
+    y_cal = splits.calibration["target"].to_numpy(dtype=np.int64)
+    y_ho = splits.holdout["target"].to_numpy(dtype=np.int64)
+    weeks_ho = splits.holdout["week_num"].to_numpy(dtype=np.int64)
+
+    feature_idx = {name: i for i, name in enumerate(ALL_FEATURES)}
+    blocks: list[tuple[str, tuple[str, ...]]] = [
+        ("Application-only (8)", APP_FEATURES),
+        ("+ Credit Bureau (15)", APP_FEATURES + BUREAU_FEATURES),
+        ("+ Payment Transactions (20)", APP_FEATURES + BUREAU_FEATURES + TXN_FEATURES),
+        (
+            "Full 24 features (+ Velocity)",
+            APP_FEATURES + BUREAU_FEATURES + TXN_FEATURES + VELOCITY_FEATURES,
+        ),
+    ]
+
+    results: list[dict[str, Any]] = []
+    prev_gini: float | None = None
+    prev_pr: float | None = None
+    for label, cols in blocks:
+        idxs = [feature_idx[c] for c in cols]
+        cat_local = [i for i, c in enumerate(cols) if c in ("region_kz", "channel")]
+        model = lgb.LGBMClassifier(
+            n_estimators=260,
+            learning_rate=0.04,
+            num_leaves=31,
+            min_child_samples=35,
+            subsample=0.85,
+            subsample_freq=1,
+            colsample_bytree=0.85,
+            reg_alpha=1.0,
+            reg_lambda=2.0,
+            random_state=seed,
+            n_jobs=4,
+            verbose=-1,
+        )
+        model.fit(x_tr_all[:, idxs], y_tr, categorical_feature=cat_local)
+        cal_raw = np.asarray(model.predict_proba(x_cal_all[:, idxs])[:, 1], dtype=np.float64)
+        ho_raw = np.asarray(model.predict_proba(x_ho_all[:, idxs])[:, 1], dtype=np.float64)
+        calibrator, _ = select_and_fit_calibrator(cal_raw, y_cal, seed=seed)
+        ho_cal = calibrator.predict(ho_raw)
+
+        m = compute_binary_metrics(y_ho, ho_cal)
+        stab = compute_weekly_stability(y_ho, ho_cal, weeks_ho)
+        results.append(
+            {
+                "block": label,
+                "feature_count": len(cols),
+                "holdout_roc_auc": round(m.roc_auc, 4),
+                "holdout_gini": round(m.gini, 4),
+                "delta_gini": round(m.gini - prev_gini, 4) if prev_gini is not None else 0.0,
+                "holdout_pr_auc": round(m.pr_auc, 4),
+                "delta_pr_auc": round(m.pr_auc - prev_pr, 4) if prev_pr is not None else 0.0,
+                "stability_score": round(stab.stability_score, 4),
+                "cal_brier": round(m.brier_score, 5),
+                "cal_ece": round(m.ece_10bin, 5),
+            }
+        )
+        prev_gini = m.gini
+        prev_pr = m.pr_auc
+    return results
+
+
+async def _run_concurrent_load_test(
+    cfg: Settings,
+    sample_hold: pd.DataFrame,
+    *,
+    total_requests: int = 500,
+    concurrency: int = 50,
+) -> dict[str, Any]:
+    """Run a 50-worker concurrent async load test (500 /score requests) against FastAPI."""
+    app = create_app(settings=cfg)
+    payloads: list[dict[str, Any]] = []
+    rows_list = list(sample_hold.itertuples(index=False))
+    for idx in range(total_requests):
+        row = rows_list[idx % len(rows_list)]
+        payloads.append(
+            {
+                "customer_id": f"{row.customer_id}-L{idx}",
+                "feature_source": "underwriter_summary",
+                "loan_amount_kzt": float(row.loan_amount_kzt),
+                "annuity_kzt": float(row.annuity_kzt),
+                "income_kzt": float(row.income_kzt),
+                "tenure_months": int(row.tenure_months),
+                "region_kz": str(row.region_kz),
+                "channel": str(row.channel),
+                "active_loans": int(row.active_loans),
+                "total_debt_kzt": float(row.total_debt_kzt),
+                "credit_utilization": float(row.credit_utilization),
+                "utilization_trend_90d": float(row.utilization_trend_90d),
+                "bureau_max_dpd_30d": int(row.bureau_max_dpd_30d),
+                "bureau_max_dpd_180d": int(row.bureau_max_dpd_180d),
+                "missed_payments_30d": int(row.missed_payments_30d),
+                "missed_payments_90d": int(row.missed_payments_90d),
+                "missed_payments_180d": int(row.missed_payments_180d),
+                "max_dpd_90d": int(row.max_dpd_90d),
+                "max_dpd_180d": int(row.max_dpd_180d),
+                "prior_app_count": int(row.prior_app_count),
+                "prior_app_velocity_90d": int(row.prior_app_velocity_90d),
+                "prior_approval_ratio": float(row.prior_approval_ratio),
+                "days_since_prev_app": float(row.days_since_prev_app),
+            }
+        )
+
+    app.state.runtime.startup()
+    sem = asyncio.Semaphore(concurrency)
+    server_latencies_ms: list[float] = []
+    e2e_latencies_ms: list[float] = []
+    errors = 0
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Warmup 5 requests before timed load measurement
+            for i in range(5):
+                await client.post("/score", json=payloads[i])
+
+            async def _worker(body: dict[str, Any]) -> None:
+                nonlocal errors
+                async with sem:
+                    t_req = time.perf_counter()
+                    resp = await client.post("/score", json=body)
+                    e2e_ms = (time.perf_counter() - t_req) * 1000.0
+                    if resp.status_code != 200:
+                        errors += 1
+                    else:
+                        e2e_latencies_ms.append(e2e_ms)
+                        server_latencies_ms.append(float(resp.json()["latency_ms"]))
+
+            t_start = time.perf_counter()
+            await asyncio.gather(*(_worker(p) for p in payloads))
+            wall_s = time.perf_counter() - t_start
+    finally:
+        app.state.runtime.shutdown()
+
+    return {
+        "total_requests": total_requests,
+        "concurrency": concurrency,
+        "errors": errors,
+        "wall_seconds": round(wall_s, 3),
+        "rps": round(total_requests / max(wall_s, 1e-6), 1),
+        "server_latency_ms": {
+            "p50": round(float(np.percentile(server_latencies_ms, 50)), 2),
+            "p95": round(float(np.percentile(server_latencies_ms, 95)), 2),
+            "p99": round(float(np.percentile(server_latencies_ms, 99)), 2),
+            "max": round(float(np.max(server_latencies_ms)), 2),
+        },
+        "e2e_concurrent_ms": {
+            "p50": round(float(np.percentile(e2e_latencies_ms, 50)), 2),
+            "p95": round(float(np.percentile(e2e_latencies_ms, 95)), 2),
+            "p99": round(float(np.percentile(e2e_latencies_ms, 99)), 2),
+            "max": round(float(np.max(e2e_latencies_ms)), 2),
+        },
+    }
+
+
+def _run_uci_real_credit_benchmark(seed: int = 42) -> dict[str, Any]:
+    """Validate modeling & calibration pipeline on real UCI Default of Credit Card Clients (30k)."""
+    try:
+        ds = fetch_openml(data_id=42477, as_frame=True, parser="auto")
+    except Exception as exc:
+        return {"available": False, "reason": str(exc)}
+
+    X = ds.data.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+    y = pd.to_numeric(ds.target, errors="coerce").to_numpy(dtype=np.int64)
+
+    # Strict ordered out-of-sample split (60% train / 20% cal / 20% holdout; zero random leakage)
+    n = len(y)
+    n_tr = int(n * 0.60)
+    n_cal = int(n * 0.80)
+    X_tr, y_tr = X[:n_tr], y[:n_tr]
+    X_cal, y_cal = X[n_tr:n_cal], y[n_tr:n_cal]
+    X_ho, y_ho = X[n_cal:], y[n_cal:]
+
+    logreg = Pipeline(
+        steps=[
+            ("imp", SimpleImputer(strategy="median")),
+            ("sc", StandardScaler()),
+            ("clf", LogisticRegression(max_iter=1000, random_state=seed)),
+        ]
+    ).fit(X_tr, y_tr)
+
+    lgbm = lgb.LGBMClassifier(
+        n_estimators=220,
+        learning_rate=0.04,
+        num_leaves=31,
+        min_child_samples=40,
+        subsample=0.85,
+        colsample_bytree=0.85,
+        random_state=seed,
+        n_jobs=4,
+        verbose=-1,
+    ).fit(X_tr, y_tr)
+
+    cb = CatBoostClassifier(
+        iterations=300,
+        learning_rate=0.05,
+        depth=6,
+        l2_leaf_reg=5.0,
+        random_seed=seed,
+        thread_count=4,
+        verbose=False,
+        allow_writing_files=False,
+    ).fit(X_tr, y_tr)
+
+    models_out: list[dict[str, Any]] = []
+    for name, mdl in (("logistic_regression", logreg), ("lightgbm", lgbm), ("catboost", cb)):
+        cal_raw = np.asarray(mdl.predict_proba(X_cal)[:, 1], dtype=np.float64)
+        ho_raw = np.asarray(mdl.predict_proba(X_ho)[:, 1], dtype=np.float64)
+        calibrator, _ = select_and_fit_calibrator(cal_raw, y_cal, seed=seed)
+        ho_cal = calibrator.predict(ho_raw)
+        raw_m = compute_binary_metrics(y_ho, ho_raw)
+        cal_m = compute_binary_metrics(y_ho, ho_cal)
+        models_out.append(
+            {
+                "model_family": name,
+                "calibration_method": calibrator.method,
+                "holdout_roc_auc": round(cal_m.roc_auc, 4),
+                "holdout_gini": round(cal_m.gini, 4),
+                "holdout_pr_auc": round(cal_m.pr_auc, 4),
+                "holdout_ks": round(cal_m.ks_statistic, 4),
+                "raw_brier": round(raw_m.brier_score, 5),
+                "cal_brier": round(cal_m.brier_score, 5),
+                "raw_ece": round(raw_m.ece_10bin, 5),
+                "cal_ece": round(cal_m.ece_10bin, 5),
+            }
+        )
+
+    return {
+        "available": True,
+        "dataset": "UCI Default of Credit Card Clients (OpenML ID 42477)",
+        "rows": {"total": n, "train": len(y_tr), "calibration": len(y_cal), "holdout": len(y_ho)},
+        "holdout_default_rate": round(float(np.mean(y_ho)), 4),
+        "models": models_out,
+    }
+
+
 def run_benchmark(settings: Settings | None = None) -> dict[str, Any]:
     """Execute the end-to-end 26k-row reproducible benchmark and write reports/benchmark_latest."""
     cfg = settings or get_settings()
@@ -117,6 +417,7 @@ def run_benchmark(settings: Settings | None = None) -> dict[str, Any]:
         train_end_week=cfg.train_end_week,
         calibration_end_week=cfg.calibration_end_week,
         holdout_end_week=cfg.holdout_end_week,
+        label_maturity_days=cfg.label_maturity_days,
     )
 
     y_hold = splits.holdout["target"].to_numpy(dtype=np.int64)
@@ -130,6 +431,9 @@ def run_benchmark(settings: Settings | None = None) -> dict[str, Any]:
         n_bootstrap=300,
         seed=cfg.random_seed,
     )
+
+    # Feature-group ablation table
+    ablation_table = _run_feature_ablation(splits, seed=cfg.random_seed)
 
     # Drift evaluation: clean in-distribution check vs shifted production_stream (weeks 48..51)
     cal_df = splits.calibration.copy()
@@ -159,39 +463,18 @@ def run_benchmark(settings: Settings | None = None) -> dict[str, Any]:
     )
     engine.dispose()
 
-    # Live FastAPI /score latency benchmark (200 real requests from holdout)
-    app = create_app(settings=cfg)
-    latencies_ms: list[float] = []
-    sample_hold = splits.holdout.head(200)
-    with TestClient(app) as client:
-        for row in sample_hold.itertuples(index=False):
-            payload = {
-                "customer_id": str(row.customer_id),
-                "loan_amount_kzt": float(row.loan_amount_kzt),
-                "annuity_kzt": float(row.annuity_kzt),
-                "income_kzt": float(row.income_kzt),
-                "tenure_months": int(row.tenure_months),
-                "region_kz": str(row.region_kz),
-                "channel": str(row.channel),
-                "active_loans": int(row.active_loans),
-                "total_debt_kzt": float(row.total_debt_kzt),
-                "credit_utilization": float(row.credit_utilization),
-                "utilization_trend_90d": float(row.utilization_trend_90d),
-                "bureau_max_dpd_30d": int(row.bureau_max_dpd_30d),
-                "bureau_max_dpd_180d": int(row.bureau_max_dpd_180d),
-                "missed_payments_30d": int(row.missed_payments_30d),
-                "missed_payments_90d": int(row.missed_payments_90d),
-                "missed_payments_180d": int(row.missed_payments_180d),
-                "max_dpd_90d": int(row.max_dpd_90d),
-                "max_dpd_180d": int(row.max_dpd_180d),
-                "prior_app_count": int(row.prior_app_count),
-                "prior_app_velocity_90d": int(row.prior_app_velocity_90d),
-                "prior_approval_ratio": float(row.prior_approval_ratio),
-                "days_since_prev_app": float(row.days_since_prev_app),
-            }
-            resp = client.post("/score", json=payload)
-            assert resp.status_code == 200
-            latencies_ms.append(float(resp.json()["latency_ms"]))
+    # Concurrent async FastAPI /score load test (50 concurrent workers, 500 total requests)
+    load_test_stats = asyncio.run(
+        _run_concurrent_load_test(
+            cfg,
+            splits.holdout.head(250),
+            total_requests=500,
+            concurrency=50,
+        )
+    )
+
+    # Real non-synthetic public benchmark check (UCI Default of Credit Card Clients)
+    uci_benchmark = _run_uci_real_credit_benchmark(seed=cfg.random_seed)
 
     models_table: list[dict[str, Any]] = []
     for c in summary.candidates:
@@ -229,6 +512,12 @@ def run_benchmark(settings: Settings | None = None) -> dict[str, Any]:
     result: dict[str, Any] = {
         "dataset_counts": counts,
         "split_sizes": summary.split_sizes,
+        "label_maturity": {
+            "maturity_days": cfg.label_maturity_days,
+            "train_cutoff_date": str(splits.train_cutoff_date),
+            "maturity_cutoff_date": str(splits.maturity_cutoff_date),
+            "censored_immature_rows": splits.censored_immature_rows,
+        },
         "default_rates": {
             "train": round(float(splits.train["target"].mean()), 4),
             "calibration": round(float(splits.calibration["target"].mean()), 4),
@@ -251,12 +540,9 @@ def run_benchmark(settings: Settings | None = None) -> dict[str, Any]:
             "version": summary.challenger_version,
         },
         "models": models_table,
-        "latency_ms_200_calls": {
-            "p50": round(float(np.percentile(latencies_ms, 50)), 2),
-            "p95": round(float(np.percentile(latencies_ms, 95)), 2),
-            "p99": round(float(np.percentile(latencies_ms, 99)), 2),
-            "max": round(float(np.max(latencies_ms)), 2),
-        },
+        "feature_ablation": ablation_table,
+        "concurrent_load_test": load_test_stats,
+        "uci_real_credit_benchmark": uci_benchmark,
         "drift": {
             "clean_calibration_check": {
                 "overall_status": clean_drift.overall_status,
