@@ -13,6 +13,7 @@ import json
 import os
 import tempfile
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -54,12 +55,15 @@ os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
 
 @dataclass(frozen=True)
 class TemporalSplits:
-    """Strictly chronological non-overlapping splits by WEEK_NUM."""
+    """Strictly chronological non-overlapping splits by WEEK_NUM with 90-day maturity censoring."""
 
     train: pd.DataFrame
     calibration: pd.DataFrame
     holdout: pd.DataFrame
     production_stream: pd.DataFrame
+    censored_immature_rows: int = 0
+    train_cutoff_date: date | None = None
+    maturity_cutoff_date: date | None = None
 
 
 def split_temporal_frame(
@@ -68,9 +72,15 @@ def split_temporal_frame(
     train_end_week: int = 31,
     calibration_end_week: int = 39,
     holdout_end_week: int = 47,
+    label_maturity_days: int = 90,
 ) -> TemporalSplits:
-    """Split feature DataFrame strictly chronologically by week_num (zero random splitting)."""
-    train = df[df["week_num"] <= train_end_week].copy()
+    """Split feature DataFrame strictly chronologically by week_num (zero random splitting).
+
+    Enforces label-maturity censoring by excluding applications within the last
+    `label_maturity_days` (default 90 days) prior to the training cutoff date so immature
+    repayment windows never leak into training labels.
+    """
+    raw_train = df[df["week_num"] <= train_end_week].copy()
     calibration = df[
         (df["week_num"] > train_end_week) & (df["week_num"] <= calibration_end_week)
     ].copy()
@@ -79,10 +89,26 @@ def split_temporal_frame(
     ].copy()
     production_stream = df[df["week_num"] > holdout_end_week].copy()
 
-    if train.empty or calibration.empty or holdout.empty:
+    if raw_train.empty or calibration.empty or holdout.empty:
         raise ValueError(
             "Temporal splits must all be non-empty: "
-            f"train={len(train)}, cal={len(calibration)}, holdout={len(holdout)}"
+            f"train={len(raw_train)}, cal={len(calibration)}, holdout={len(holdout)}"
+        )
+
+    raw_dates = pd.to_datetime(raw_train["date_decision"]).dt.date
+    train_cutoff_date = raw_dates.max()
+    if label_maturity_days > 0:
+        maturity_cutoff_date = train_cutoff_date - timedelta(days=label_maturity_days)
+        train = raw_train[raw_dates <= maturity_cutoff_date].copy()
+        censored_immature_rows = len(raw_train) - len(train)
+    else:
+        maturity_cutoff_date = train_cutoff_date
+        train = raw_train
+        censored_immature_rows = 0
+
+    if train.empty:
+        raise ValueError(
+            f"No matured training rows remained after {label_maturity_days}-day censoring."
         )
 
     assert int(train["week_num"].max()) < int(calibration["week_num"].min())
@@ -95,6 +121,9 @@ def split_temporal_frame(
         calibration=calibration,
         holdout=holdout,
         production_stream=production_stream,
+        censored_immature_rows=censored_immature_rows,
+        train_cutoff_date=train_cutoff_date,
+        maturity_cutoff_date=maturity_cutoff_date,
     )
 
 
@@ -433,6 +462,7 @@ def run_training_pipeline(
         train_end_week=cfg.train_end_week,
         calibration_end_week=cfg.calibration_end_week,
         holdout_end_week=cfg.holdout_end_week,
+        label_maturity_days=cfg.label_maturity_days,
     )
 
     y_train = splits.train["target"].to_numpy(dtype=np.int64)
@@ -573,6 +603,8 @@ def run_training_pipeline(
                     "model_family": family,
                     "calibration_method": calibrator.method,
                     "train_rows": len(splits.train),
+                    "censored_immature_rows": splits.censored_immature_rows,
+                    "label_maturity_days": cfg.label_maturity_days,
                     "calibration_rows": len(splits.calibration),
                     "holdout_rows": len(splits.holdout),
                     "t_approve": t_approve,
@@ -678,6 +710,7 @@ def run_training_pipeline(
         challenger_version=challenger_version,
         split_sizes={
             "train": len(splits.train),
+            "censored_immature_train": splits.censored_immature_rows,
             "calibration": len(splits.calibration),
             "holdout": len(splits.holdout),
             "production_stream": len(splits.production_stream),

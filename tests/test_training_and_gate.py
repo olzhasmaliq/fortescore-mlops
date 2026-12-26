@@ -114,9 +114,14 @@ def test_end_to_end_temporal_training_and_mlflow_promotion(tmp_path: Path) -> No
     frame = extract_training_frame(engine)
     engine.dispose()
 
-    # Verify strict chronological split order
-    splits = split_temporal_frame(frame)
-    assert splits.train["week_num"].max() == 31
+    # Verify strict chronological split order and 90-day label-maturity censoring
+    splits = split_temporal_frame(frame, label_maturity_days=90)
+    assert splits.censored_immature_rows > 0
+    assert splits.train_cutoff_date is not None
+    assert splits.maturity_cutoff_date is not None
+    assert (splits.train_cutoff_date - splits.maturity_cutoff_date).days == 90
+    assert splits.train["date_decision"].max() <= splits.maturity_cutoff_date
+    assert splits.train["week_num"].max() <= 19
     assert splits.calibration["week_num"].min() == 32
     assert splits.calibration["week_num"].max() == 39
     assert splits.holdout["week_num"].min() == 40
