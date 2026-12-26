@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,12 @@ from sqlalchemy import func, select
 from fortescore.config import Settings
 from fortescore.data.synthetic import generate_synthetic_credit_data
 from fortescore.db.loader import load_dataset
-from fortescore.db.models import InferenceLog, create_db_engine
+from fortescore.db.models import (
+    InferenceLog,
+    ModelRollbackAudit,
+    ShadowPrediction,
+    create_db_engine,
+)
 from fortescore.features.store import build_features_from_score_request, extract_training_frame
 from fortescore.schemas import ScoreRequest
 from fortescore.serving.main import create_app
@@ -183,7 +189,105 @@ def test_score_shap_additivity_persistence_and_latency(trained_env: Settings) ->
         p95_ms = float(np.percentile(latencies, 95))
         assert p95_ms < 50.0, f"p95 scoring latency {p95_ms:.2f} ms exceeded 50 ms budget"
 
-        # Verify inference_logs persisted all requests
+        # Verify inference_logs and shadow_predictions persisted requests
         with app.state.runtime.engine.connect() as conn:
             log_count = conn.execute(select(func.count()).select_from(InferenceLog)).scalar_one()
+            shadow_count = conn.execute(
+                select(func.count()).select_from(ShadowPrediction)
+            ).scalar_one()
         assert log_count >= 202
+        if health["challenger_loaded"]:
+            assert shadow_count >= 202
+
+
+def test_provenance_freshness_bearer_auth_and_model_rollback(trained_env: Settings) -> None:
+    """Verify feature_source/snapshot_timestamp guards, Bearer auth, and POST /model/rollback."""
+    secured_cfg = trained_env.model_copy(
+        update={"api_key": "test-secret-token-42", "dev_mode": False}
+    )
+    app = create_app(settings=secured_cfg)
+    base_payload = {
+        "customer_id": "AUTH-TEST-01",
+        "loan_amount_kzt": 1_200_000,
+        "annuity_kzt": 75_000,
+        "income_kzt": 550_000,
+        "tenure_months": 24,
+        "region_kz": "Astana",
+        "channel": "mobile_app",
+    }
+
+    with TestClient(app) as client:
+        # 1. Bearer auth blocks unauthenticated and invalid-token calls
+        assert client.get("/model/info").status_code == 401
+        assert client.post("/score", json=base_payload).status_code == 401
+        assert (
+            client.get("/model/info", headers={"Authorization": "Bearer wrong"}).status_code == 401
+        )
+
+        auth_headers = {"Authorization": "Bearer test-secret-token-42"}
+        info = client.get("/model/info", headers=auth_headers)
+        assert info.status_code == 200
+        initial_version = info.json()["model_version"]
+
+        # 2. Input provenance validation & snapshot freshness guards
+        bad_source = {**base_payload, "feature_source": "raw_history"}
+        assert client.post("/score", json=bad_source, headers=auth_headers).status_code == 422
+
+        stale_snap = {
+            **base_payload,
+            "snapshot_timestamp": (datetime.now(UTC) - timedelta(days=30)).isoformat(),
+        }
+        assert client.post("/score", json=stale_snap, headers=auth_headers).status_code == 422
+
+        future_snap = {
+            **base_payload,
+            "snapshot_timestamp": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
+        }
+        assert client.post("/score", json=future_snap, headers=auth_headers).status_code == 422
+
+        good_res = client.post("/score", json=base_payload, headers=auth_headers)
+        assert good_res.status_code == 200
+        assert good_res.json()["feature_source"] == "underwriter_summary"
+
+        # 3. Model rollback switches @champion to another validated Registry version + audits in DB
+        health = client.get("/health").json()
+        target_ver = health["challenger_version"] or initial_version
+
+        assert (
+            client.post(
+                "/model/rollback",
+                json={"target_version": "999", "reason": "nonexistent check"},
+                headers=auth_headers,
+            ).status_code
+            == 404
+        )
+
+        rb = client.post(
+            "/model/rollback",
+            json={"target_version": target_ver, "reason": "Emergency rollback drill"},
+            headers=auth_headers,
+        )
+        assert rb.status_code == 200
+        rb_data = rb.json()
+        assert rb_data["previous_version"] == initial_version
+        assert rb_data["active_version"] == target_ver
+
+        # Roll back to original champion to leave fixture clean
+        rb_back = client.post(
+            "/model/rollback",
+            json={"target_version": initial_version, "reason": "Restore primary champion"},
+            headers=auth_headers,
+        )
+        assert rb_back.status_code == 200
+
+        with app.state.runtime.engine.connect() as conn:
+            audit_cnt = conn.execute(
+                select(func.count()).select_from(ModelRollbackAudit)
+            ).scalar_one()
+        assert audit_cnt >= 2
+
+    # 4. FORTESCORE_DEV_MODE=1 bypasses Bearer auth cleanly
+    dev_cfg = secured_cfg.model_copy(update={"dev_mode": True})
+    dev_app = create_app(settings=dev_cfg)
+    with TestClient(dev_app) as client:
+        assert client.get("/model/info").status_code == 200
