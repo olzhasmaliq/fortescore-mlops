@@ -1,6 +1,6 @@
 -- Point-in-Time Credit Risk Feature View (PostgreSQL 16)
 -- Strictly enforces history.date < application.date_decision (zero look-ahead leakage).
--- Uses analytical window functions (COUNT/SUM/MAX/AVG/LAG OVER) + LATERAL point-in-time joins.
+-- Uses analytical window functions (COUNT/SUM/MAX/AVG OVER) + LATERAL point-in-time joins.
 
 CREATE OR REPLACE VIEW v_credit_features AS
 WITH app_window AS (
@@ -36,11 +36,7 @@ WITH app_window AS (
             PARTITION BY a.customer_id
             ORDER BY a.date_decision
             RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL '1 day' PRECEDING
-        ) AS prev_app_date,
-        LAG(a.date_decision) OVER (
-            PARTITION BY a.customer_id
-            ORDER BY a.date_decision, a.case_id
-        ) AS lag_app_date
+        ) AS prev_app_date
     FROM applications a
 ),
 bureau_ranked AS (

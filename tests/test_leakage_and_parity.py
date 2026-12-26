@@ -348,3 +348,187 @@ def test_idempotent_loader(tmp_path: Path) -> None:
     assert counts_first == counts_second
     assert counts_first["applications"] == 520
     engine.dispose()
+
+
+def test_same_day_multi_application_parity_zero_intraday_leakage(tmp_path: Path) -> None:
+    """Same-day applications by one customer must never leak into each other."""
+    from datetime import date
+
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'same_day.db'}")
+    from fortescore.db.models import init_db
+
+    init_db(engine)
+    cid = "CUST-SAMEDAY-01"
+    prior_day = date(2025, 5, 1)
+    same_day = date(2025, 6, 15)
+
+    with engine.begin() as conn:
+        conn.execute(
+            insert(Application.__table__),
+            [
+                {
+                    "case_id": 90000,
+                    "customer_id": cid,
+                    "date_decision": prior_day,
+                    "week_num": 16,
+                    "loan_amount_kzt": 800_000.0,
+                    "annuity_kzt": 55_000.0,
+                    "income_kzt": 450_000.0,
+                    "tenure_months": 18,
+                    "region_kz": "Astana",
+                    "channel": "mobile_app",
+                    "was_approved": 1,
+                    "target": 0,
+                },
+                {
+                    "case_id": 90001,
+                    "customer_id": cid,
+                    "date_decision": same_day,
+                    "week_num": 22,
+                    "loan_amount_kzt": 1_200_000.0,
+                    "annuity_kzt": 80_000.0,
+                    "income_kzt": 450_000.0,
+                    "tenure_months": 24,
+                    "region_kz": "Astana",
+                    "channel": "mobile_app",
+                    "was_approved": 0,
+                    "target": 1,
+                },
+                {
+                    "case_id": 90002,
+                    "customer_id": cid,
+                    "date_decision": same_day,
+                    "week_num": 22,
+                    "loan_amount_kzt": 1_500_000.0,
+                    "annuity_kzt": 95_000.0,
+                    "income_kzt": 450_000.0,
+                    "tenure_months": 24,
+                    "region_kz": "Astana",
+                    "channel": "web",
+                    "was_approved": 1,
+                    "target": 0,
+                },
+            ],
+        )
+        conn.execute(
+            insert(CreditBureauHistory.__table__),
+            [
+                {
+                    "bureau_id": 91001,
+                    "customer_id": cid,
+                    "report_date": same_day - timedelta(days=20),
+                    "active_loans": 2,
+                    "total_debt_kzt": 600_000.0,
+                    "max_dpd_30d": 0,
+                    "max_dpd_180d": 5,
+                    "credit_utilization": 0.42,
+                },
+                {
+                    "bureau_id": 91002,
+                    "customer_id": cid,
+                    "report_date": same_day,
+                    "active_loans": 9,
+                    "total_debt_kzt": 9_000_000.0,
+                    "max_dpd_30d": 90,
+                    "max_dpd_180d": 180,
+                    "credit_utilization": 1.85,
+                },
+            ],
+        )
+        conn.execute(
+            insert(PaymentTransaction.__table__),
+            [
+                {
+                    "txn_id": 92001,
+                    "customer_id": cid,
+                    "txn_date": same_day - timedelta(days=15),
+                    "amount_kzt": 55_000.0,
+                    "days_past_due": 4,
+                    "is_missed": 0,
+                },
+                {
+                    "txn_id": 92002,
+                    "customer_id": cid,
+                    "txn_date": same_day,
+                    "amount_kzt": 55_000.0,
+                    "days_past_due": 120,
+                    "is_missed": 1,
+                },
+            ],
+        )
+
+    offline = extract_training_frame(engine).set_index("case_id")
+    engine.dispose()
+
+    bureau_recs = [
+        BureauRecord(
+            report_date=same_day - timedelta(days=20),
+            active_loans=2,
+            total_debt_kzt=600_000.0,
+            max_dpd_30d=0,
+            max_dpd_180d=5,
+            credit_utilization=0.42,
+        ),
+        BureauRecord(
+            report_date=same_day,
+            active_loans=9,
+            total_debt_kzt=9_000_000.0,
+            max_dpd_30d=90,
+            max_dpd_180d=180,
+            credit_utilization=1.85,
+        ),
+    ]
+    txn_recs = [
+        PaymentTxnRecord(
+            txn_date=same_day - timedelta(days=15),
+            amount_kzt=55_000.0,
+            days_past_due=4,
+            is_missed=0,
+        ),
+        PaymentTxnRecord(
+            txn_date=same_day,
+            amount_kzt=55_000.0,
+            days_past_due=120,
+            is_missed=1,
+        ),
+    ]
+    all_apps = [
+        (90001, 1_200_000.0, 80_000.0, "mobile_app", 0),
+        (90002, 1_500_000.0, 95_000.0, "web", 1),
+    ]
+
+    for case_id, amt, ann, ch, _approved in all_apps:
+        # Include the OTHER same-day application in prior_applications to prove strict < cutoff
+        other_priors = [
+            PriorApplicationRecord(date_decision=prior_day, was_approved=1),
+            *[
+                PriorApplicationRecord(date_decision=same_day, was_approved=o_app)
+                for o_cid, _, _, _, o_app in all_apps
+                if o_cid != case_id
+            ],
+        ]
+        online = compute_online_features(
+            ApplicationPayload(
+                customer_id=cid,
+                date_decision=same_day,
+                loan_amount_kzt=amt,
+                annuity_kzt=ann,
+                income_kzt=450_000.0,
+                tenure_months=24,
+                region_kz="Astana",
+                channel=ch,
+            ),
+            bureau_recs,
+            txn_recs,
+            other_priors,
+        ).model_dump()
+
+        row = offline.loc[case_id]
+        # Neither same-day application may see the other (strictly 1 prior app from May 1)
+        assert float(row["prior_app_count"]) == 1.0
+        assert float(row["prior_approval_ratio"]) == 1.0
+        assert float(row["days_since_prev_app"]) == float((same_day - prior_day).days)
+        for col in NUMERIC_FEATURES:
+            assert abs(float(row[col]) - float(online[col])) < 1e-9, (
+                f"Same-day parity breach on case_id={case_id}, feature={col}"
+            )

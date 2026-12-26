@@ -14,7 +14,12 @@ from sqlalchemy import insert
 from fortescore.config import Settings
 from fortescore.data.synthetic import generate_synthetic_credit_data
 from fortescore.db.loader import load_dataset
-from fortescore.db.models import CreditBureauHistory, PaymentTransaction, create_db_engine
+from fortescore.db.models import (
+    Application,
+    CreditBureauHistory,
+    PaymentTransaction,
+    create_db_engine,
+)
 from fortescore.features.store import compute_online_features, extract_training_frame
 from fortescore.schemas import (
     NUMERIC_FEATURES,
@@ -129,6 +134,47 @@ def test_postgres16_feature_view_parity_and_scoring(tmp_path: Path) -> None:
     after_frame = extract_training_frame(engine).set_index("case_id")
     after_vec = after_frame.loc[latest_row["case_id"], list(NUMERIC_FEATURES)].to_numpy(float)
     np.testing.assert_allclose(before_vec, after_vec, atol=1e-12)
+
+    # Verify PostgreSQL 16 RANGE window excludes intra-day sibling applications
+    same_day = latest_row["date_decision"] + timedelta(days=7)
+    sd_cid = "CUST-PG-SAMEDAY"
+    with engine.begin() as conn:
+        conn.execute(
+            insert(Application.__table__),
+            [
+                {
+                    "case_id": 990001,
+                    "customer_id": sd_cid,
+                    "date_decision": same_day,
+                    "week_num": 51,
+                    "loan_amount_kzt": 1_000_000.0,
+                    "annuity_kzt": 70_000.0,
+                    "income_kzt": 450_000.0,
+                    "tenure_months": 18,
+                    "region_kz": "Astana",
+                    "channel": "mobile_app",
+                    "was_approved": 0,
+                    "target": 1,
+                },
+                {
+                    "case_id": 990002,
+                    "customer_id": sd_cid,
+                    "date_decision": same_day,
+                    "week_num": 51,
+                    "loan_amount_kzt": 1_200_000.0,
+                    "annuity_kzt": 80_000.0,
+                    "income_kzt": 450_000.0,
+                    "tenure_months": 18,
+                    "region_kz": "Astana",
+                    "channel": "web",
+                    "was_approved": 1,
+                    "target": 0,
+                },
+            ],
+        )
+    sd_frame = extract_training_frame(engine).set_index("case_id")
+    assert float(sd_frame.loc[990001, "prior_app_count"]) == 0.0
+    assert float(sd_frame.loc[990002, "prior_app_count"]) == 0.0
     engine.dispose()
 
     # Train + promote @champion + score live via FastAPI backed by Postgres 16
