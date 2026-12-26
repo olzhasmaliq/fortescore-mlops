@@ -57,10 +57,31 @@ class Settings(BaseSettings):
         description="Operational underwriting cost per manual-review application (KZT).",
     )
 
-    # Temporal split boundaries (WEEK_NUM 0..51)
+    # Temporal split boundaries (WEEK_NUM 0..51) & label maturity censoring
     train_end_week: int = Field(default=31, ge=1)
     calibration_end_week: int = Field(default=39, ge=2)
     holdout_end_week: int = Field(default=47, ge=3)
+    label_maturity_days: int = Field(
+        default=90,
+        ge=0,
+        le=180,
+        description="Days excluded from training tail to enforce 90-day DPD label maturity.",
+    )
+
+    # Serving authentication & feature freshness guardrails
+    api_key: str | None = Field(
+        default=None,
+        description="Optional Bearer token protecting scoring/lifecycle endpoints.",
+    )
+    dev_mode: bool = Field(
+        default=False,
+        description="Bypass Bearer token auth when FORTESCORE_DEV_MODE=1.",
+    )
+    max_snapshot_age_hours: float = Field(
+        default=168.0,
+        gt=0.0,
+        description="Maximum allowed age (hours) of incoming feature snapshot_timestamp.",
+    )
 
     # Promotion gate thresholds
     min_holdout_gini: float = Field(default=0.45, ge=0.0, le=1.0)

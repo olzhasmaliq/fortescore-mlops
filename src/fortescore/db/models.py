@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 
-from sqlalchemy import Date, DateTime, Float, Index, Integer, String, Text, create_engine
+from sqlalchemy import Date, DateTime, Float, Index, Integer, String, Text, create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -86,6 +86,14 @@ class InferenceLog(Base):
         index=True,
     )
     customer_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    feature_source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="underwriter_summary"
+    )
+    snapshot_timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )
     model_name: Mapped[str] = mapped_column(String(128), nullable=False)
     model_version: Mapped[str] = mapped_column(String(32), nullable=False)
     run_id: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -118,6 +126,48 @@ class DriftRun(Base):
     summary_json: Mapped[str] = mapped_column(Text, nullable=False)
 
 
+class ShadowPrediction(Base):
+    """Asynchronous shadow-scoring deltas comparing @challenger against @champion."""
+
+    __tablename__ = "shadow_predictions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        index=True,
+    )
+    champion_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    challenger_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    champion_pd: Mapped[float] = mapped_column(Float, nullable=False)
+    challenger_pd: Mapped[float] = mapped_column(Float, nullable=False)
+    pd_delta: Mapped[float] = mapped_column(Float, nullable=False)
+    champion_band: Mapped[str] = mapped_column(String(32), nullable=False)
+    challenger_band: Mapped[str] = mapped_column(String(32), nullable=False)
+    band_disagreement: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class ModelRollbackAudit(Base):
+    """Audit trail of MLflow Model Registry @champion rollbacks."""
+
+    __tablename__ = "model_rollbacks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    rolled_back_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        index=True,
+    )
+    model_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    previous_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    target_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_run_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason: Mapped[str] = mapped_column(String(256), nullable=False)
+
+
 def normalize_database_url(database_url: str) -> str:
     """Route bare postgresql:// URLs to pg8000 (BSD-licensed pure-Python driver)."""
     if database_url.startswith("postgresql://"):
@@ -131,9 +181,21 @@ def create_db_engine(database_url: str) -> Engine:
     """Create a configured SQLAlchemy Engine for PostgreSQL 16 or SQLite."""
     normalized = normalize_database_url(database_url)
     connect_args: dict[str, object] = {}
-    if normalized.startswith("sqlite"):
+    is_sqlite = normalized.startswith("sqlite")
+    if is_sqlite:
         connect_args["check_same_thread"] = False
-    return create_engine(normalized, future=True, pool_pre_ping=True, connect_args=connect_args)
+        connect_args["timeout"] = 15.0
+    engine = create_engine(normalized, future=True, pool_pre_ping=True, connect_args=connect_args)
+    if is_sqlite:
+
+        @event.listens_for(engine, "connect")
+        def _set_sqlite_pragmas(dbapi_conn: object, _record: object) -> None:
+            cursor = dbapi_conn.cursor()  # type: ignore[attr-defined]
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=10000")
+            cursor.close()
+
+    return engine
 
 
 def init_db(engine: Engine) -> None:
