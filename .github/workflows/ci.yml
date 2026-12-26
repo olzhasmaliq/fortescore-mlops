@@ -1,0 +1,78 @@
+name: ForteScore-MLOps CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-and-eval-gate:
+    name: Ruff, Leakage/Parity, Training Gate, TreeSHAP & Drift
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenMP runtime for LightGBM
+        run: sudo apt-get update && sudo apt-get install -y libgomp1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Lint with ruff
+        run: uv run --no-sync ruff check src tests evals
+
+      - name: Run full pytest suite (zero warnings)
+        env:
+          MLFLOW_DISABLE_AGENT_HINT: "1"
+        run: uv run --no-sync pytest -v
+
+  postgres16-e2e:
+    name: PostgreSQL 16 Feature View & E2E Scoring Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fortescore
+          POSTGRES_PASSWORD: fortescore_ci_password
+          POSTGRES_DB: fortescore_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenMP runtime for LightGBM
+        run: sudo apt-get update && sudo apt-get install -y libgomp1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run PostgreSQL 16 E2E view, parity, MLflow & scoring test
+        env:
+          FORTESCORE_PG_TEST_URL: postgresql+pg8000://fortescore:fortescore_ci_password@127.0.0.1:5432/fortescore_ci
+          MLFLOW_DISABLE_AGENT_HINT: "1"
+        run: uv run --no-sync pytest -v tests/test_postgres_integration.py

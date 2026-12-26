@@ -1,0 +1,66 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fortescore
+      POSTGRES_PASSWORD: fortescore_dev_password
+      POSTGRES_DB: fortescore
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fortescore -d fortescore"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mlflow:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    command: >
+      uv run --no-sync mlflow server
+      --backend-store-uri sqlite:////mlflow_store/mlflow.db
+      --default-artifact-root /mlflow_store/mlartifacts
+      --host 0.0.0.0
+      --port 5000
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow_data:/mlflow_store
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:5000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    environment:
+      FORTESCORE_DATABASE_URL: postgresql+pg8000://fortescore:fortescore_dev_password@postgres:5432/fortescore
+      FORTESCORE_MLFLOW_TRACKING_URI: http://mlflow:5000
+      FORTESCORE_MLFLOW_ARTIFACT_ROOT: /mlflow_store/mlartifacts
+      FORTESCORE_REPORTS_DIR: /app/reports
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    ports:
+      - "8000:8000"
+    volumes:
+      - mlflow_data:/mlflow_store
+      - reports_data:/app/reports
+    command: >
+      sh -c "uv run --no-sync python -m fortescore.training.pipeline &&
+             uv run --no-sync uvicorn fortescore.serving.main:app --host 0.0.0.0 --port 8000"
+
+volumes:
+  pg_data:
+  mlflow_data:
+  reports_data:
