@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fortescore-mlops"
+version = "0.1.0"
+description = "Production-grade temporal credit default scoring & MLOps platform (Kazakhstan consumer lending)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12,<3.13"
+authors = [
+    { name = "Olzhas Malik", email = "olzhas@example.com" },
+]
+dependencies = [
+    "catboost>=1.2.7",
+    "evidently>=0.6.7",
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    "lightgbm>=4.5.0",
+    "mlflow>=2.19.0",
+    "numpy>=2.1.0,<3.0",
+    "pandas>=2.2.3,<3.0",
+    "pg8000>=1.31.2",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "scikit-learn>=1.6.0",
+    "scipy>=1.14.0",
+    "shap>=0.46.0",
+    "sqlalchemy>=2.0.36",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.4",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.8.4",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fortescore"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    "error",
+    "ignore:.*Any type hint is inferred as AnyType.*:UserWarning",
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated.*:Warning",
+    "ignore:numpy\\.core is deprecated.*:DeprecationWarning",
+    "ignore::Warning:litestar.*",
+    "ignore::DeprecationWarning:evidently.*",
+    "ignore:ks_2samp.*:RuntimeWarning",
+    "ignore:.*pkg_resources.*:DeprecationWarning",
+]

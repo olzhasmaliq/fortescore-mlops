@@ -1,0 +1,29 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local databases, MLflow artifacts & model binaries (never commit models!)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.pkl
+*.joblib
+*.cbm
+*.lgb
+mlruns/
+mlartifacts/
+reports/
+.env
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/
