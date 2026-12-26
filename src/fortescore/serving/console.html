@@ -1,0 +1,919 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ForteScore-MLOps — Underwriter Scoring &amp; Drift Console</title>
+  <style>
+    :root {
+      --bg-canvas: #120b0e;
+      --bg-surface: #1b1116;
+      --bg-elevated: #23161c;
+      --bg-input: #2a1a22;
+      --border-subtle: #3b242f;
+      --border-strong: #593344;
+      --crimson: #c41e3a;
+      --crimson-bright: #e84a5f;
+      --crimson-soft: rgba(196, 30, 58, 0.16);
+      --gold: #d9a043;
+      --gold-soft: rgba(217, 160, 67, 0.16);
+      --sage: #3d9970;
+      --sage-soft: rgba(61, 153, 112, 0.16);
+      --ink-primary: #f5ecef;
+      --ink-secondary: #c7b2ba;
+      --ink-muted: #937b84;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(900px 500px at 85% -10%, rgba(196, 30, 58, 0.14), transparent 70%),
+        var(--bg-canvas);
+      color: var(--ink-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 28px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: rgba(18, 11, 14, 0.92);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      backdrop-filter: blur(8px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-mark {
+      width: 32px;
+      height: 32px;
+      border-radius: 6px;
+      background: linear-gradient(145deg, var(--crimson), #7a1023);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 16px;
+      color: #fff;
+      letter-spacing: -0.02em;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-sub {
+      color: var(--ink-muted);
+      font-size: 12px;
+    }
+
+    .topbar-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--sage);
+    }
+    .dot.warn { background: var(--gold); }
+    .dot.crit { background: var(--crimson-bright); }
+
+    .lang-toggle {
+      display: inline-flex;
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--bg-surface);
+    }
+
+    .lang-btn {
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .lang-btn.active {
+      background: var(--crimson);
+      color: #fff;
+    }
+
+    .workbench {
+      display: grid;
+      grid-template-columns: minmax(340px, 430px) 1fr;
+      gap: 24px;
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 24px 28px 40px;
+    }
+
+    @media (max-width: 960px) {
+      .workbench { grid-template-columns: 1fr; padding: 16px; }
+    }
+
+    .panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 20px;
+    }
+
+    .panel-title {
+      margin: 0 0 14px;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .preset-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+
+    .preset-btn {
+      padding: 9px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-elevated);
+      color: var(--ink-primary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .preset-btn:hover, .preset-btn:focus-visible {
+      border-color: var(--crimson-bright);
+      outline: none;
+    }
+    .preset-btn small {
+      display: block;
+      color: var(--ink-muted);
+      font-size: 11px;
+      margin-top: 2px;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 11px 12px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field label {
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+
+    .field input, .field select {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-input);
+      color: var(--ink-primary);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+    .field input:focus, .field select:focus {
+      outline: 2px solid var(--crimson);
+      outline-offset: 1px;
+      border-color: var(--crimson);
+    }
+
+    .submit-btn {
+      width: 100%;
+      margin-top: 16px;
+      padding: 11px 16px;
+      border: 0;
+      border-radius: 7px;
+      background: var(--crimson);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .submit-btn:hover { background: #d62443; }
+    .submit-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .results-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .decision-grid {
+      display: grid;
+      grid-template-columns: 230px 1fr;
+      gap: 20px;
+      align-items: center;
+    }
+
+    @media (max-width: 680px) {
+      .decision-grid { grid-template-columns: 1fr; }
+    }
+
+    .gauge-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 8px 0;
+    }
+
+    .gauge-svg {
+      width: 210px;
+      height: 122px;
+      overflow: visible;
+    }
+
+    .band-badge {
+      display: inline-block;
+      margin-top: 4px;
+      padding: 5px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+    .band-approve { background: var(--sage-soft); color: #67d4a3; border: 1px solid var(--sage); }
+    .band-manual_review { background: var(--gold-soft); color: #f0be6b; border: 1px solid var(--gold); }
+    .band-decline { background: var(--crimson-soft); color: #ff7b8e; border: 1px solid var(--crimson); }
+
+    .kpi-ledger {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+    }
+
+    .kpi-cell {
+      padding: 12px 14px;
+      border-radius: 8px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin-bottom: 3px;
+    }
+
+    .kpi-value {
+      font-size: 19px;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+
+    .shap-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .shap-row {
+      display: grid;
+      grid-template-columns: 1fr 160px;
+      gap: 14px;
+      align-items: center;
+      padding: 10px 12px;
+      border-radius: 7px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+    }
+
+    @media (max-width: 680px) {
+      .shap-row { grid-template-columns: 1fr; }
+    }
+
+    .shap-meta {
+      font-size: 13px;
+      color: var(--ink-primary);
+    }
+    .shap-sub {
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin-top: 2px;
+    }
+
+    .bar-track {
+      position: relative;
+      height: 18px;
+      border-radius: 4px;
+      background: #150d11;
+      overflow: hidden;
+      border: 1px solid var(--border-subtle);
+    }
+    .bar-mid {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 1px;
+      background: var(--border-strong);
+    }
+    .bar-fill {
+      position: absolute;
+      top: 2px;
+      bottom: 2px;
+      border-radius: 3px;
+    }
+    .bar-fill.risk { background: var(--crimson-bright); left: 50%; }
+    .bar-fill.safe { background: var(--sage); right: 50%; }
+
+    .bar-val {
+      font-size: 11px;
+      color: var(--ink-secondary);
+      text-align: right;
+      margin-top: 4px;
+    }
+
+    .drift-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .drift-metrics {
+      display: flex;
+      gap: 18px;
+      flex-wrap: wrap;
+      font-size: 13px;
+      color: var(--ink-secondary);
+    }
+
+    .secondary-btn {
+      padding: 7px 13px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--ink-primary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .secondary-btn:hover { border-color: var(--crimson-bright); }
+
+    .error-banner {
+      display: none;
+      padding: 10px 14px;
+      border-radius: 7px;
+      border: 1px solid var(--crimson);
+      background: var(--crimson-soft);
+      color: #ffb3be;
+      font-size: 13px;
+    }
+
+    .disclaimer {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 0 28px 28px;
+      color: var(--ink-muted);
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">F</div>
+      <div>
+        <h1>ForteScore-MLOps</h1>
+        <div class="brand-sub">Kazakhstan Consumer Credit Underwriting &amp; Drift Console</div>
+      </div>
+    </div>
+    <div class="topbar-controls">
+      <div class="pill" id="model-pill">
+        <span class="dot" id="model-dot"></span>
+        <span id="model-status-text">Loading champion...</span>
+      </div>
+      <div class="lang-toggle" role="group" aria-label="Explanation language">
+        <button type="button" class="lang-btn active" id="btn-lang-en">EN</button>
+        <button type="button" class="lang-btn" id="btn-lang-ru">RU</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <section class="panel" aria-label="Borrower application form">
+      <h2 class="panel-title">Borrower Profile</h2>
+
+      <div class="preset-row">
+        <button type="button" class="preset-btn" id="preset-prime">
+          Prime Borrower
+          <small>Low DTI, 0 DPD</small>
+        </button>
+        <button type="button" class="preset-btn" id="preset-borderline">
+          Borderline Review
+          <small>Rising utilization</small>
+        </button>
+        <button type="button" class="preset-btn" id="preset-highrisk">
+          High-Risk DPD
+          <small>Missed payments</small>
+        </button>
+      </div>
+
+      <form id="score-form">
+        <div class="form-grid">
+          <div class="field">
+            <label for="loan_amount_kzt">Loan Amount (KZT)</label>
+            <input id="loan_amount_kzt" name="loan_amount_kzt" type="number" step="10000" required />
+          </div>
+          <div class="field">
+            <label for="annuity_kzt">Monthly Annuity (KZT)</label>
+            <input id="annuity_kzt" name="annuity_kzt" type="number" step="1000" required />
+          </div>
+          <div class="field">
+            <label for="income_kzt">Monthly Income (KZT)</label>
+            <input id="income_kzt" name="income_kzt" type="number" step="10000" required />
+          </div>
+          <div class="field">
+            <label for="tenure_months">Tenure (Months)</label>
+            <input id="tenure_months" name="tenure_months" type="number" min="3" max="120" required />
+          </div>
+          <div class="field">
+            <label for="region_kz">Region (KZ)</label>
+            <select id="region_kz" name="region_kz">
+              <option value="Astana">Astana</option>
+              <option value="Almaty">Almaty</option>
+              <option value="Shymkent">Shymkent</option>
+              <option value="Karaganda">Karaganda</option>
+              <option value="Aktobe">Aktobe</option>
+              <option value="Atyrau">Atyrau</option>
+              <option value="East_KZ">East_KZ</option>
+              <option value="Other">Other</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="channel">Channel</label>
+            <select id="channel" name="channel">
+              <option value="mobile_app">mobile_app</option>
+              <option value="branch">branch</option>
+              <option value="partner_pos">partner_pos</option>
+              <option value="web">web</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="active_loans">Active Bureau Loans</label>
+            <input id="active_loans" name="active_loans" type="number" min="0" max="30" required />
+          </div>
+          <div class="field">
+            <label for="total_debt_kzt">Total Bureau Debt (KZT)</label>
+            <input id="total_debt_kzt" name="total_debt_kzt" type="number" step="10000" required />
+          </div>
+          <div class="field">
+            <label for="credit_utilization">Credit Utilization (0-1.5)</label>
+            <input id="credit_utilization" name="credit_utilization" type="number" step="0.01" min="0" max="2" required />
+          </div>
+          <div class="field">
+            <label for="utilization_trend_90d">90d Util Trend (-1..1)</label>
+            <input id="utilization_trend_90d" name="utilization_trend_90d" type="number" step="0.01" min="-2" max="2" required />
+          </div>
+          <div class="field">
+            <label for="max_dpd_90d">Max DPD (90d)</label>
+            <input id="max_dpd_90d" name="max_dpd_90d" type="number" min="0" max="365" required />
+          </div>
+          <div class="field">
+            <label for="bureau_max_dpd_180d">Bureau Max DPD (180d)</label>
+            <input id="bureau_max_dpd_180d" name="bureau_max_dpd_180d" type="number" min="0" max="365" required />
+          </div>
+          <div class="field">
+            <label for="missed_payments_30d">Missed Payments (30d)</label>
+            <input id="missed_payments_30d" name="missed_payments_30d" type="number" min="0" max="30" required />
+          </div>
+          <div class="field">
+            <label for="missed_payments_90d">Missed Payments (90d)</label>
+            <input id="missed_payments_90d" name="missed_payments_90d" type="number" min="0" max="90" required />
+          </div>
+        </div>
+
+        <button type="submit" class="submit-btn" id="score-submit-btn">Score Application</button>
+      </form>
+    </section>
+
+    <section class="results-stack" aria-label="Scoring decision and drift monitor">
+      <div class="error-banner" id="error-banner" role="alert"></div>
+
+      <div class="panel">
+        <div class="panel-title">
+          <span>Underwriting Decision</span>
+          <span class="brand-sub" id="request-meta">Ready to score</span>
+        </div>
+
+        <div class="decision-grid">
+          <div class="gauge-wrap">
+            <svg class="gauge-svg" viewBox="0 0 200 115" aria-label="Calibrated PD gauge">
+              <path d="M 20 100 A 80 80 0 0 1 180 100" fill="none" stroke="#332028" stroke-width="14" stroke-linecap="round" />
+              <path id="gauge-arc" d="M 20 100 A 80 80 0 0 1 180 100" fill="none" stroke="#c41e3a" stroke-width="14" stroke-linecap="round" stroke-dasharray="251.33" stroke-dashoffset="251.33" />
+              <text id="gauge-pd-text" x="100" y="84" text-anchor="middle" fill="#f5ecef" font-size="28" font-weight="700">--%</text>
+              <text x="100" y="104" text-anchor="middle" fill="#937b84" font-size="11">Calibrated PD</text>
+            </svg>
+            <span class="band-badge band-approve" id="decision-badge">PENDING</span>
+          </div>
+
+          <div class="kpi-ledger">
+            <div class="kpi-cell">
+              <div class="kpi-label">Expected Loss (EL = PD x LGD x EAD)</div>
+              <div class="kpi-value" id="kpi-el">-- ₸</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label">Recommended Limit</div>
+              <div class="kpi-value" id="kpi-limit">-- ₸</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label">Scoring Latency (incl. TreeSHAP)</div>
+              <div class="kpi-value" id="kpi-latency">-- ms</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="kpi-label">Model Version (MLflow @champion)</div>
+              <div class="kpi-value" id="kpi-version">--</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">
+          <span>Top-5 TreeSHAP Risk Drivers</span>
+          <span class="brand-sub">Log-odds impact (crimson increases risk, sage reduces risk)</span>
+        </div>
+        <div class="shap-list" id="shap-list">
+          <div class="brand-sub">Submit a borrower profile to inspect local TreeSHAP reason codes.</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">
+          <span>Live Drift Monitor (PSI &amp; KS)</span>
+          <button type="button" class="secondary-btn" id="btn-run-drift">Run Drift Check</button>
+        </div>
+        <div class="drift-bar">
+          <div class="drift-metrics" id="drift-summary">
+            <span>Status: <strong id="drift-status">Not run yet</strong></span>
+            <span>Prediction PSI: <strong id="drift-pred-psi">--</strong></span>
+            <span>KS p-value: <strong id="drift-ks-p">--</strong></span>
+            <span>Drifted features: <strong id="drift-feat-cnt">--</strong></span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="disclaimer">
+    Engineering demonstration using synthetic/public credit data. Not financial or underwriting advice.
+  </footer>
+
+  <script>
+    (function () {
+      const PRESETS = {
+        prime: {
+          customer_id: "DEMO-PRIME-01",
+          loan_amount_kzt: 1200000,
+          annuity_kzt: 72000,
+          income_kzt: 680000,
+          tenure_months: 24,
+          region_kz: "Astana",
+          channel: "mobile_app",
+          active_loans: 1,
+          total_debt_kzt: 350000,
+          credit_utilization: 0.22,
+          utilization_trend_90d: -0.04,
+          max_dpd_90d: 0,
+          bureau_max_dpd_180d: 0,
+          missed_payments_30d: 0,
+          missed_payments_90d: 0,
+        },
+        borderline: {
+          customer_id: "DEMO-REVIEW-02",
+          loan_amount_kzt: 2200000,
+          annuity_kzt: 145000,
+          income_kzt: 420000,
+          tenure_months: 24,
+          region_kz: "Karaganda",
+          channel: "web",
+          active_loans: 3,
+          total_debt_kzt: 1450000,
+          credit_utilization: 0.64,
+          utilization_trend_90d: 0.14,
+          max_dpd_90d: 14,
+          bureau_max_dpd_180d: 22,
+          missed_payments_30d: 0,
+          missed_payments_90d: 1,
+        },
+        highrisk: {
+          customer_id: "DEMO-DELINQ-03",
+          loan_amount_kzt: 3600000,
+          annuity_kzt: 265000,
+          income_kzt: 310000,
+          tenure_months: 18,
+          region_kz: "Shymkent",
+          channel: "partner_pos",
+          active_loans: 5,
+          total_debt_kzt: 3200000,
+          credit_utilization: 0.94,
+          utilization_trend_90d: 0.26,
+          max_dpd_90d: 48,
+          bureau_max_dpd_180d: 85,
+          missed_payments_30d: 1,
+          missed_payments_90d: 3,
+        },
+      };
+
+      let currentLang = "en";
+      let lastScoreResponse = null;
+
+      function fmtKzt(val) {
+        return new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(val) + " ₸";
+      }
+
+      function showError(msg) {
+        const el = document.getElementById("error-banner");
+        if (!msg) {
+          el.style.display = "none";
+          el.textContent = "";
+          return;
+        }
+        el.textContent = msg;
+        el.style.display = "block";
+      }
+
+      function applyPreset(name) {
+        const data = PRESETS[name];
+        if (!data) return;
+        Object.keys(data).forEach((key) => {
+          const input = document.getElementById(key);
+          if (input) input.value = String(data[key]);
+        });
+      }
+
+      function renderShap() {
+        const container = document.getElementById("shap-list");
+        if (!lastScoreResponse || !lastScoreResponse.top_reasons) return;
+        const reasons = lastScoreResponse.top_reasons;
+        const maxAbs = Math.max(0.05, ...reasons.map((r) => Math.abs(r.shap_value)));
+
+        container.innerHTML = "";
+        reasons.forEach((reason) => {
+          const row = document.createElement("div");
+          row.className = "shap-row";
+
+          const left = document.createElement("div");
+          const msg = document.createElement("div");
+          msg.className = "shap-meta";
+          msg.textContent = currentLang === "ru" ? reason.explanation_ru : reason.explanation_en;
+
+          const sub = document.createElement("div");
+          sub.className = "shap-sub";
+          sub.textContent = `${reason.feature} = ${reason.feature_value}`;
+          left.appendChild(msg);
+          left.appendChild(sub);
+
+          const right = document.createElement("div");
+          const track = document.createElement("div");
+          track.className = "bar-track";
+
+          const mid = document.createElement("div");
+          mid.className = "bar-mid";
+          track.appendChild(mid);
+
+          const fill = document.createElement("div");
+          const isRisk = reason.direction === "increases_risk";
+          fill.className = "bar-fill " + (isRisk ? "risk" : "safe");
+          const pct = Math.min(48, (Math.abs(reason.shap_value) / maxAbs) * 48);
+          fill.style.width = pct.toFixed(1) + "%";
+          track.appendChild(fill);
+
+          const valEl = document.createElement("div");
+          valEl.className = "bar-val";
+          const sign = reason.shap_value >= 0 ? "+" : "";
+          valEl.textContent = `SHAP ${sign}${reason.shap_value.toFixed(3)}`;
+
+          right.appendChild(track);
+          right.appendChild(valEl);
+
+          row.appendChild(left);
+          row.appendChild(right);
+          container.appendChild(row);
+        });
+      }
+
+      function renderDecision(res) {
+        lastScoreResponse = res;
+        const pdPct = Math.max(0, Math.min(100, res.calibrated_pd * 100));
+        const arcLen = 251.33;
+        const offset = arcLen * (1 - Math.min(1, res.calibrated_pd));
+        const arc = document.getElementById("gauge-arc");
+        arc.style.strokeDashoffset = offset.toFixed(2);
+        arc.style.stroke =
+          res.decision_band === "approve"
+            ? "#3d9970"
+            : res.decision_band === "manual_review"
+            ? "#d9a043"
+            : "#e84a5f";
+
+        document.getElementById("gauge-pd-text").textContent = pdPct.toFixed(1) + "%";
+
+        const badge = document.getElementById("decision-badge");
+        badge.className = "band-badge band-" + res.decision_band;
+        badge.textContent = res.decision_band.replace("_", " ");
+
+        document.getElementById("kpi-el").textContent = fmtKzt(res.expected_loss_kzt);
+        document.getElementById("kpi-limit").textContent = fmtKzt(res.recommended_limit_kzt);
+        document.getElementById("kpi-latency").textContent = res.latency_ms.toFixed(1) + " ms";
+        document.getElementById("kpi-version").textContent = `v${res.model_version}`;
+        document.getElementById("request-meta").textContent = `req ${res.request_id.slice(0, 8)}`;
+
+        renderShap();
+      }
+
+      async function loadHealth() {
+        try {
+          const resp = await fetch("/health");
+          const data = await resp.json();
+          const dot = document.getElementById("model-dot");
+          const txt = document.getElementById("model-status-text");
+          if (data.model_loaded) {
+            dot.className = "dot";
+            txt.textContent = `${data.model_name}@champion v${data.model_version}`;
+          } else {
+            dot.className = "dot crit";
+            txt.textContent = "No champion loaded (503 fail-closed)";
+          }
+        } catch (err) {
+          document.getElementById("model-status-text").textContent = "Health check failed";
+        }
+      }
+
+      function renderDrift(d) {
+        document.getElementById("drift-status").textContent = d.overall_status;
+        document.getElementById("drift-pred-psi").textContent = d.prediction_psi.toFixed(4);
+        document.getElementById("drift-ks-p").textContent = d.prediction_ks_pvalue.toExponential(2);
+        document.getElementById("drift-feat-cnt").textContent =
+          `${d.drifted_feature_count} (${d.critical_feature_count} critical)`;
+      }
+
+      async function loadDriftLatest() {
+        try {
+          const resp = await fetch("/drift/latest");
+          if (resp.ok) {
+            renderDrift(await resp.json());
+          }
+        } catch (_) {
+          /* ignore if not run yet */
+        }
+      }
+
+      async function triggerDriftRun() {
+        const btn = document.getElementById("btn-run-drift");
+        btn.disabled = true;
+        showError("");
+        try {
+          const resp = await fetch("/drift/run", { method: "POST" });
+          const body = await resp.json();
+          if (!resp.ok) {
+            showError(body.detail || "Drift check failed.");
+            return;
+          }
+          renderDrift(body);
+        } catch (err) {
+          showError("Network error while running drift check.");
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
+      async function submitScore(evt) {
+        evt.preventDefault();
+        showError("");
+        const btn = document.getElementById("score-submit-btn");
+        btn.disabled = true;
+        try {
+          const missed90 = Number(document.getElementById("missed_payments_90d").value);
+          const maxDpd90 = Number(document.getElementById("max_dpd_90d").value);
+          const payload = {
+            customer_id: "UNDERWRITER-UI",
+            loan_amount_kzt: Number(document.getElementById("loan_amount_kzt").value),
+            annuity_kzt: Number(document.getElementById("annuity_kzt").value),
+            income_kzt: Number(document.getElementById("income_kzt").value),
+            tenure_months: Number(document.getElementById("tenure_months").value),
+            region_kz: document.getElementById("region_kz").value,
+            channel: document.getElementById("channel").value,
+            active_loans: Number(document.getElementById("active_loans").value),
+            total_debt_kzt: Number(document.getElementById("total_debt_kzt").value),
+            credit_utilization: Number(document.getElementById("credit_utilization").value),
+            utilization_trend_90d: Number(document.getElementById("utilization_trend_90d").value),
+            bureau_max_dpd_30d: Math.min(30, maxDpd90),
+            bureau_max_dpd_180d: Number(document.getElementById("bureau_max_dpd_180d").value),
+            missed_payments_30d: Number(document.getElementById("missed_payments_30d").value),
+            missed_payments_90d: missed90,
+            missed_payments_180d: missed90,
+            max_dpd_90d: maxDpd90,
+            max_dpd_180d: Math.max(maxDpd90, Number(document.getElementById("bureau_max_dpd_180d").value)),
+          };
+
+          const resp = await fetch("/score", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const body = await resp.json();
+          if (!resp.ok) {
+            showError(body.detail || `Scoring failed (${resp.status}).`);
+            return;
+          }
+          renderDecision(body);
+        } catch (err) {
+          showError("Unable to reach /score endpoint.");
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
+      document.addEventListener("DOMContentLoaded", () => {
+        applyPreset("borderline");
+        loadHealth();
+        loadDriftLatest();
+
+        document.getElementById("preset-prime").addEventListener("click", () => {
+          applyPreset("prime");
+          document.getElementById("score-form").requestSubmit();
+        });
+        document.getElementById("preset-borderline").addEventListener("click", () => {
+          applyPreset("borderline");
+          document.getElementById("score-form").requestSubmit();
+        });
+        document.getElementById("preset-highrisk").addEventListener("click", () => {
+          applyPreset("highrisk");
+          document.getElementById("score-form").requestSubmit();
+        });
+
+        document.getElementById("btn-lang-en").addEventListener("click", () => {
+          currentLang = "en";
+          document.getElementById("btn-lang-en").classList.add("active");
+          document.getElementById("btn-lang-ru").classList.remove("active");
+          renderShap();
+        });
+        document.getElementById("btn-lang-ru").addEventListener("click", () => {
+          currentLang = "ru";
+          document.getElementById("btn-lang-ru").classList.add("active");
+          document.getElementById("btn-lang-en").classList.remove("active");
+          renderShap();
+        });
+
+        document.getElementById("score-form").addEventListener("submit", submitScore);
+        document.getElementById("btn-run-drift").addEventListener("click", triggerDriftRun);
+      });
+    })();
+  </script>
+</body>
+</html>
